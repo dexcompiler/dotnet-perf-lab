@@ -5,8 +5,8 @@
 
 using System.Diagnostics;
 using System.Text;
+using System.Text.Json;
 using System.Text.RegularExpressions;
-using System.Xml.Linq;
 
 return Scaffold.Run(args);
 
@@ -61,31 +61,8 @@ static class Scaffold
 
         var ns = options.Namespace ?? ToNamespace(projectName);
         var existingAncestor = NearestExistingDirectory(root);
-
-        // Inherit repository build policy instead of overriding it.
-        var buildProps = FindUpwards(existingAncestor, "Directory.Build.props");
-        var inherited = buildProps is null
-            ? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
-            : DeclaredProperties(buildProps);
-
-        var tfm = options.TargetFramework;
-        if (tfm is null && !inherited.ContainsKey("TargetFramework") && !inherited.ContainsKey("TargetFrameworks"))
-            tfm = DetectTargetFramework(existingAncestor);
-
-        var effectiveTfm = tfm ?? inherited.GetValueOrDefault("TargetFramework") ?? inherited.GetValueOrDefault("TargetFrameworks") ?? "";
-        var runtimeMajor = Regex.Matches(effectiveTfm, @"net(\d+)\.\d")
-            .Select(m => int.Parse(m.Groups[1].Value))
-            .DefaultIfEmpty(0)
-            .Max();
-        var bdnVersion = options.BdnVersion
-            ?? (runtimeMajor > StableBdnMaxRuntimeMajor ? NewRuntimeBdnVersion : StableBdnVersion);
-
-        var packagesProps = FindUpwards(existingAncestor, "Directory.Packages.props");
-        var centralPackages = packagesProps is not null && UsesCentralPackageManagement(packagesProps);
-
-        var packages = new List<string> { BdnPackage };
-        if (options.IncludeWindowsDiagnostics)
-            packages.Add(BdnWindowsPackage);
+        var gitRoot = FindGitRoot(existingAncestor);
+        var projectPath = Path.Combine(root, $"{projectName}.csproj");
 
         var references = options.References.Select(r =>
         {
@@ -95,105 +72,375 @@ static class Scaffold
             return Path.GetRelativePath(root, full).Replace('\\', '/');
         }).ToList();
 
-        var files = new Dictionary<string, string>
-        {
-            [$"{projectName}.csproj"] = ProjectFile(tfm, inherited, packages, centralPackages ? null : bdnVersion, references),
-            ["Program.cs"] = ProgramFile(ns),
-            ["BenchmarkConfig.cs"] = ConfigFile(ns),
-            ["ExampleBenchmarks.cs"] = ExampleFile(ns),
-            [".gitignore"] = "BenchmarkDotNet.Artifacts/\n",
-        };
-
-        // All-or-nothing: refuse before writing anything if a file would be overwritten.
-        var clashes = files.Keys.Select(f => Path.Combine(root, f)).Where(File.Exists).ToList();
+        string[] outputNames = [$"{projectName}.csproj", "Program.cs", "BenchmarkConfig.cs", "ExampleBenchmarks.cs", ".gitignore"];
+        // All-or-nothing: refuse before creating any directory or provisional file if a target file exists.
+        var clashes = outputNames.Select(f => Path.Combine(root, f)).Where(File.Exists).ToList();
         if (clashes.Count > 0 && !options.Force)
             throw new ScaffoldException($"Refusing to overwrite (pass --force): {string.Join(", ", clashes)}");
 
-        Directory.CreateDirectory(root);
-        foreach (var (name, content) in files)
-            File.WriteAllText(Path.Combine(root, name), content.ReplaceLineEndings("\n"), new UTF8Encoding(false));
+        var mutations = new MutationLog(MissingDirectoriesDeepestFirst(root));
+        var committed = false;
 
-        var projectPath = Path.Combine(root, $"{projectName}.csproj");
-        Console.WriteLine($"Created {projectPath}");
-        Console.WriteLine(tfm is null
-            ? $"  TargetFramework: inherited from {buildProps}"
-            : $"  TargetFramework: {tfm}");
-        if (buildProps is not null && inherited.Count > 0)
-            Console.WriteLine($"  Inherits build policy from {buildProps}");
+        try
+        {
+            Directory.CreateDirectory(root);
 
-        var effectiveBdnVersion = bdnVersion;
-        if (centralPackages)
+            // Evaluate a provisional project with the exact intended name, directory and body-level
+            // TargetFramework so MSBuildProjectName, MSBuildProjectDirectory and import order match final build.
+            var probe = ProbeProvisionalProject(projectPath, options.TargetFramework, options.Force, mutations);
+
+            var hasInheritedTfm = !string.IsNullOrEmpty(probe.TargetFramework) || !string.IsNullOrEmpty(probe.TargetFrameworks);
+            var tfm = options.TargetFramework;
+            if (tfm is null && !hasInheritedTfm)
+            {
+                tfm = DetectTargetFramework(existingAncestor, gitRoot);
+                // Re-probe with the chosen TargetFramework in the project body so conditional CPM
+                // and PackageVersion items match the exact final project evaluation.
+                probe = ProbeProvisionalProject(projectPath, tfm, options.Force, mutations);
+            }
+
+            var effectiveTfm = tfm ?? (!string.IsNullOrEmpty(probe.TargetFramework) ? probe.TargetFramework : probe.TargetFrameworks);
+            var innerTfms = tfm is null && string.IsNullOrEmpty(probe.TargetFramework)
+                ? SplitTargetFrameworks(probe.TargetFrameworks)
+                : [];
+            var isMultiTargeted = innerTfms.Count > 0;
+
+            var packages = new List<string> { BdnPackage };
+            if (options.IncludeWindowsDiagnostics)
+                packages.Add(BdnWindowsPackage);
+
+            var clearInheritedTargetFrameworks = tfm is not null && !string.IsNullOrEmpty(probe.InheritedTargetFrameworks);
+            var perTfmSpecs = new List<TfmPackageSpec>();
+            var warnings = new List<string>();
+            var packageMessages = new List<string>();
+
+            if (isMultiTargeted)
+            {
+                foreach (var innerTfm in innerTfms)
+                {
+                    var innerProbe = ProbeExistingProject(projectPath, innerTfm);
+                    var innerMajor = ParseMaxRuntimeMajor(innerTfm);
+                    var desiredVer = options.BdnVersion
+                        ?? (innerMajor > StableBdnMaxRuntimeMajor ? NewRuntimeBdnVersion : StableBdnVersion);
+
+                    var localPins = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    var effectiveVer = desiredVer;
+
+                    if (innerProbe.CentralPackageManagement)
+                    {
+                        var packagesSource = innerProbe.DirectoryPackagesPropsPath ?? "MSBuild";
+                        foreach (var package in packages)
+                        {
+                            if (innerProbe.PackageVersions.TryGetValue(package, out var evaluatedVer) &&
+                                !string.IsNullOrEmpty(evaluatedVer))
+                            {
+                                packageMessages.Add($"  Central package management ({innerTfm}): {package} {evaluatedVer} already pinned ({packagesSource})");
+                                if (package == BdnPackage)
+                                    effectiveVer = evaluatedVer;
+                            }
+                            else
+                            {
+                                localPins[package] = desiredVer;
+                                packageMessages.Add($"  Central package management ({innerTfm}): added project-local PackageVersion {package} {desiredVer} (shared config untouched)");
+                            }
+                        }
+                    }
+                    else
+                    {
+                        packageMessages.Add($"  BenchmarkDotNet ({innerTfm}): {desiredVer}");
+                    }
+
+                    if (innerMajor > StableBdnMaxRuntimeMajor && effectiveVer.StartsWith("0.15.", StringComparison.Ordinal))
+                        warnings.Add($"BenchmarkDotNet {effectiveVer} cannot launch .NET {innerMajor} ({innerTfm}) benchmarks by default.");
+
+                    perTfmSpecs.Add(new TfmPackageSpec(innerTfm, innerProbe.CentralPackageManagement, desiredVer, localPins));
+                }
+            }
+            else
+            {
+                var singleTfm = tfm ?? (!string.IsNullOrEmpty(probe.TargetFramework) ? probe.TargetFramework : innerTfms.FirstOrDefault() ?? "");
+                var singleMajor = ParseMaxRuntimeMajor(singleTfm);
+                var desiredVer = options.BdnVersion
+                    ?? (singleMajor > StableBdnMaxRuntimeMajor ? NewRuntimeBdnVersion : StableBdnVersion);
+
+                var localPins = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                var effectiveVer = desiredVer;
+
+                if (probe.CentralPackageManagement)
+                {
+                    var packagesSource = probe.DirectoryPackagesPropsPath ?? "MSBuild";
+                    foreach (var package in packages)
+                    {
+                        if (probe.PackageVersions.TryGetValue(package, out var evaluatedVer) &&
+                            !string.IsNullOrEmpty(evaluatedVer))
+                        {
+                            packageMessages.Add($"  Central package management: {package} {evaluatedVer} already pinned ({packagesSource})");
+                            if (package == BdnPackage)
+                                effectiveVer = evaluatedVer;
+                        }
+                        else
+                        {
+                            localPins[package] = desiredVer;
+                            packageMessages.Add($"  Central package management: added project-local PackageVersion {package} {desiredVer} (shared config untouched)");
+                        }
+                    }
+                }
+                else
+                {
+                    packageMessages.Add($"  BenchmarkDotNet: {desiredVer}");
+                }
+
+                if (singleMajor > StableBdnMaxRuntimeMajor && effectiveVer.StartsWith("0.15.", StringComparison.Ordinal))
+                    warnings.Add($"BenchmarkDotNet {effectiveVer} cannot launch .NET {singleMajor} benchmarks by default.");
+
+                perTfmSpecs.Add(new TfmPackageSpec(singleTfm, probe.CentralPackageManagement, desiredVer, localPins));
+            }
+
+            var utf8NoBom = new UTF8Encoding(false);
+            var files = new Dictionary<string, string>
+            {
+                [$"{projectName}.csproj"] = ProjectFile(tfm, clearInheritedTargetFrameworks, probe, packages, isMultiTargeted, perTfmSpecs, references),
+                ["Program.cs"] = ProgramFile(ns),
+                ["BenchmarkConfig.cs"] = ConfigFile(ns),
+                ["ExampleBenchmarks.cs"] = ExampleFile(ns),
+                [".gitignore"] = "BenchmarkDotNet.Artifacts/\n",
+            };
+
+            foreach (var (name, content) in files)
+            {
+                var path = Path.Combine(root, name);
+                var bytes = utf8NoBom.GetBytes(content.ReplaceLineEndings("\n"));
+                mutations.WriteFile(path, bytes, allowOverwriteExisting: options.Force);
+            }
+
+            // Final verification: probe the actual generated project file (and every inner TFM when multi-targeted)
+            // to confirm effective MSBuild policy and absence of duplicate PackageVersion pins.
+            VerifyFinalEvaluation(projectPath, isMultiTargeted, perTfmSpecs, packages);
+
+            committed = true;
+
+            Console.WriteLine($"Created {projectPath}");
+            Console.WriteLine(tfm is null
+                ? $"  TargetFramework: inherited ({effectiveTfm}) from {probe.DirectoryBuildPropsPath ?? "MSBuild"}"
+                : $"  TargetFramework: {tfm}");
+            if (!string.IsNullOrEmpty(probe.DirectoryBuildPropsPath) && File.Exists(probe.DirectoryBuildPropsPath))
+                Console.WriteLine($"  Inherits build policy from {probe.DirectoryBuildPropsPath}");
+
+            foreach (var message in packageMessages)
+                Console.WriteLine(message);
+
+            foreach (var warning in warnings)
+            {
+                Console.WriteLine($"  warning: {warning}");
+                Console.WriteLine($"           Use {NewRuntimeBdnVersion}+ or a CsProjCoreToolchain job (see references/benchmarkdotnet-workflow.md).");
+            }
+
+            var solution = options.NoSolution ? null : options.Solution ?? FindSolution(existingAncestor);
+            if (solution is not null)
+            {
+                var solutionPath = Path.GetFullPath(solution);
+                var solutionDir = Path.GetDirectoryName(solutionPath)!;
+                // Referenced projects are normally in the solution already; re-adding them fails the whole command.
+                var (code, output) = RunDotnet(solutionDir, "sln", solutionPath, "add", projectPath, "--include-references", "false");
+                if (code != 0 && output.Contains("include-references", StringComparison.OrdinalIgnoreCase))
+                    (code, output) = RunDotnet(solutionDir, "sln", solutionPath, "add", projectPath); // older SDKs
+                Console.WriteLine(code == 0
+                    ? $"  Added to solution {solution}"
+                    : $"  warning: could not add to solution {solution}: {output.Trim()}");
+            }
+
+            Console.WriteLine();
+            Console.WriteLine("Next:");
+            if (isMultiTargeted && innerTfms.Count > 1)
+            {
+                foreach (var innerTfm in innerTfms)
+                    Console.WriteLine($"  dotnet run -c Release -f {innerTfm} --project \"{projectPath}\" -- --filter \"*ExampleBenchmarks*\" --job short");
+            }
+            else
+            {
+                Console.WriteLine($"  dotnet run -c Release --project \"{projectPath}\" -- --filter \"*ExampleBenchmarks*\" --job short");
+            }
+            Console.WriteLine("Replace ExampleBenchmarks with domain benchmarks backed by correctness tests.");
+            return 0;
+        }
+        finally
+        {
+            if (!committed)
+            {
+                var rollbackErrors = mutations.Rollback();
+                foreach (var error in rollbackErrors)
+                    Console.Error.WriteLine($"warning: rollback issue: {error}");
+            }
+        }
+    }
+
+    static void VerifyFinalEvaluation(string projectPath, bool isMultiTargeted, List<TfmPackageSpec> specs, List<string> packages)
+    {
+        var outerProbe = ProbeExistingProject(projectPath);
+        if (string.IsNullOrEmpty(outerProbe.TargetFramework) && string.IsNullOrEmpty(outerProbe.TargetFrameworks))
+            throw new ScaffoldException($"Final MSBuild evaluation of {projectPath} produced no TargetFramework or TargetFrameworks.");
+
+        if (!isMultiTargeted)
+        {
+            if (!string.IsNullOrEmpty(outerProbe.TargetFramework) && !string.IsNullOrEmpty(outerProbe.TargetFrameworks))
+                throw new ScaffoldException($"Final MSBuild evaluation of {projectPath} has both TargetFramework and TargetFrameworks set.");
+
+            VerifySingleTfmEvaluation(projectPath, outerProbe, specs[0], packages);
+            return;
+        }
+
+        foreach (var spec in specs)
+        {
+            var innerProbe = ProbeExistingProject(projectPath, spec.TargetFramework);
+            VerifySingleTfmEvaluation(projectPath, innerProbe, spec, packages);
+        }
+    }
+
+    static void VerifySingleTfmEvaluation(string projectPath, MsBuildProbe finalProbe, TfmPackageSpec spec, List<string> packages)
+    {
+        if (finalProbe.CentralPackageManagement != spec.CentralPackageManagement)
+        {
+            throw new ScaffoldException(
+                $"Final MSBuild evaluation of {projectPath} ({spec.TargetFramework}) disagreed on ManagePackageVersionsCentrally " +
+                $"(expected {spec.CentralPackageManagement}, evaluated {finalProbe.CentralPackageManagement}).");
+        }
+
+        if (spec.CentralPackageManagement)
         {
             foreach (var package in packages)
             {
-                var pinned = EnsurePackageVersion(packagesProps!, package, bdnVersion);
-                Console.WriteLine(pinned is null
-                    ? $"  Central package management: added {package} {bdnVersion} to {packagesProps}"
-                    : $"  Central package management: {package} {pinned} already pinned in {packagesProps}");
-                if (package == BdnPackage && pinned is not null)
-                    effectiveBdnVersion = pinned;
+                if (!finalProbe.PackageVersions.TryGetValue(package, out var ver) || string.IsNullOrEmpty(ver))
+                {
+                    throw new ScaffoldException(
+                        $"Final MSBuild evaluation of {projectPath} ({spec.TargetFramework}) has no active PackageVersion for '{package}'.");
+                }
+                if (finalProbe.DuplicatePackageVersions.Contains(package))
+                {
+                    throw new ScaffoldException(
+                        $"Final MSBuild evaluation of {projectPath} ({spec.TargetFramework}) produced duplicate PackageVersion items for '{package}'.");
+                }
             }
         }
-        else
-        {
-            Console.WriteLine($"  BenchmarkDotNet: {bdnVersion}");
-        }
-
-        if (runtimeMajor > StableBdnMaxRuntimeMajor && effectiveBdnVersion.StartsWith("0.15.", StringComparison.Ordinal))
-        {
-            Console.WriteLine($"  warning: BenchmarkDotNet {effectiveBdnVersion} cannot launch .NET {runtimeMajor} benchmarks by default.");
-            Console.WriteLine($"           Use {NewRuntimeBdnVersion}+ or a CsProjCoreToolchain job (see references/benchmarkdotnet-workflow.md).");
-        }
-
-        var solution = options.NoSolution ? null : options.Solution ?? FindSolution(existingAncestor);
-        if (solution is not null)
-        {
-            var solutionPath = Path.GetFullPath(solution);
-            var solutionDir = Path.GetDirectoryName(solutionPath)!;
-            // Referenced projects are normally in the solution already; re-adding them fails the whole command.
-            var (code, output) = RunDotnet(solutionDir, "sln", solutionPath, "add", projectPath, "--include-references", "false");
-            if (code != 0 && output.Contains("include-references", StringComparison.OrdinalIgnoreCase))
-                (code, output) = RunDotnet(solutionDir, "sln", solutionPath, "add", projectPath); // older SDKs
-            Console.WriteLine(code == 0
-                ? $"  Added to solution {solution}"
-                : $"  warning: could not add to solution {solution}: {output.Trim()}");
-        }
-
-        Console.WriteLine();
-        Console.WriteLine("Next:");
-        Console.WriteLine($"  dotnet run -c Release --project \"{projectPath}\" -- --filter \"*ExampleBenchmarks*\" --job short");
-        Console.WriteLine("Replace ExampleBenchmarks with domain benchmarks backed by correctness tests.");
-        return 0;
     }
 
-    static string ProjectFile(string? tfm, Dictionary<string, string> inherited, List<string> packages, string? version, List<string> references)
+    static string ProjectFile(
+        string? tfm,
+        bool clearInheritedTargetFrameworks,
+        MsBuildProbe probe,
+        List<string> packages,
+        bool isMultiTargeted,
+        List<TfmPackageSpec> specs,
+        List<string> references)
     {
         var props = new StringBuilder();
-        void Prop(string name, string value)
+        void PropIfUnset(string name, string existing, string value)
         {
-            if (!inherited.ContainsKey(name))
+            if (string.IsNullOrEmpty(existing))
                 props.AppendLine($"    <{name}>{value}</{name}>");
         }
 
         props.AppendLine("    <OutputType>Exe</OutputType>");
         if (tfm is not null)
-            props.AppendLine($"    <TargetFramework>{tfm}</TargetFramework>");
-        Prop("Nullable", "enable");
-        Prop("ImplicitUsings", "enable");
-        Prop("IsPackable", "false");
-        // Symbols let DisassemblyDiagnoser interleave source; BenchmarkDotNet rejects non-optimized builds.
-        Prop("DebugType", "portable");
-        Prop("Optimize", "true");
-
-        var items = new StringBuilder();
-        foreach (var package in packages)
         {
-            items.AppendLine(version is null
-                ? $"    <PackageReference Include=\"{package}\" />"
-                : $"    <PackageReference Include=\"{package}\" Version=\"{version}\" />");
+            if (clearInheritedTargetFrameworks)
+                props.AppendLine("    <TargetFrameworks />");
+            props.AppendLine($"    <TargetFramework>{tfm}</TargetFramework>");
         }
-        foreach (var reference in references)
-            items.AppendLine($"    <ProjectReference Include=\"{reference}\" />");
+        PropIfUnset("Nullable", probe.Nullable, "enable");
+        PropIfUnset("ImplicitUsings", probe.ImplicitUsings, "enable");
+        PropIfUnset("IsPackable", probe.IsPackable, "false");
+        // Symbols let DisassemblyDiagnoser interleave source; Microsoft.NET.Sdk defaults DebugType to portable.
+        PropIfUnset("DebugType", probe.DebugType, "portable");
+        // Suppress analyzer false positives in strict repos (BDN requires public types, fixed-seed Random, etc.).
+        props.AppendLine("    <NoWarn>$(NoWarn);CA1515;CA1822;CA5394;CS1591</NoWarn>");
+
+        var itemGroups = new StringBuilder();
+        var allCpm = specs.All(static s => s.CentralPackageManagement);
+        var noneCpm = specs.All(static s => !s.CentralPackageManagement);
+
+        if (!isMultiTargeted)
+        {
+            var spec = specs[0];
+            itemGroups.AppendLine("  <ItemGroup>");
+            foreach (var package in packages)
+            {
+                if (spec.CentralPackageManagement)
+                {
+                    if (spec.LocalPackageVersions.TryGetValue(package, out var localVer))
+                        itemGroups.AppendLine($"    <PackageVersion Include=\"{package}\" Version=\"{localVer}\" />");
+                    itemGroups.AppendLine($"    <PackageReference Include=\"{package}\" />");
+                }
+                else
+                {
+                    itemGroups.AppendLine($"    <PackageReference Include=\"{package}\" Version=\"{spec.DesiredVersion}\" />");
+                }
+            }
+            foreach (var reference in references)
+                itemGroups.AppendLine($"    <ProjectReference Include=\"{reference}\" />");
+            itemGroups.AppendLine("  </ItemGroup>");
+        }
+        else if (allCpm)
+        {
+            itemGroups.AppendLine("  <ItemGroup>");
+            foreach (var package in packages)
+                itemGroups.AppendLine($"    <PackageReference Include=\"{package}\" />");
+            foreach (var reference in references)
+                itemGroups.AppendLine($"    <ProjectReference Include=\"{reference}\" />");
+            itemGroups.AppendLine("  </ItemGroup>");
+
+            foreach (var spec in specs)
+            {
+                if (spec.LocalPackageVersions.Count == 0)
+                    continue;
+                itemGroups.AppendLine();
+                itemGroups.AppendLine($"  <ItemGroup Condition=\"'$(TargetFramework)' == '{spec.TargetFramework}'\">");
+                foreach (var (package, localVer) in spec.LocalPackageVersions)
+                    itemGroups.AppendLine($"    <PackageVersion Include=\"{package}\" Version=\"{localVer}\" />");
+                itemGroups.AppendLine("  </ItemGroup>");
+            }
+        }
+        else if (noneCpm && specs.Select(static s => s.DesiredVersion).Distinct(StringComparer.Ordinal).Count() == 1)
+        {
+            itemGroups.AppendLine("  <ItemGroup>");
+            foreach (var package in packages)
+                itemGroups.AppendLine($"    <PackageReference Include=\"{package}\" Version=\"{specs[0].DesiredVersion}\" />");
+            foreach (var reference in references)
+                itemGroups.AppendLine($"    <ProjectReference Include=\"{reference}\" />");
+            itemGroups.AppendLine("  </ItemGroup>");
+        }
+        else
+        {
+            if (references.Count > 0)
+            {
+                itemGroups.AppendLine("  <ItemGroup>");
+                foreach (var reference in references)
+                    itemGroups.AppendLine($"    <ProjectReference Include=\"{reference}\" />");
+                itemGroups.AppendLine("  </ItemGroup>");
+                itemGroups.AppendLine();
+            }
+
+            for (int i = 0; i < specs.Count; i++)
+            {
+                var spec = specs[i];
+                if (i > 0)
+                    itemGroups.AppendLine();
+                itemGroups.AppendLine($"  <ItemGroup Condition=\"'$(TargetFramework)' == '{spec.TargetFramework}'\">");
+                foreach (var package in packages)
+                {
+                    if (spec.CentralPackageManagement)
+                    {
+                        if (spec.LocalPackageVersions.TryGetValue(package, out var localVer))
+                            itemGroups.AppendLine($"    <PackageVersion Include=\"{package}\" Version=\"{localVer}\" />");
+                        itemGroups.AppendLine($"    <PackageReference Include=\"{package}\" />");
+                    }
+                    else
+                    {
+                        itemGroups.AppendLine($"    <PackageReference Include=\"{package}\" Version=\"{spec.DesiredVersion}\" />");
+                    }
+                }
+                itemGroups.AppendLine("  </ItemGroup>");
+            }
+        }
 
         return $"""
             <Project Sdk="Microsoft.NET.Sdk">
@@ -202,9 +449,7 @@ static class Scaffold
             {props.ToString().TrimEnd()}
               </PropertyGroup>
 
-              <ItemGroup>
-            {items.ToString().TrimEnd()}
-              </ItemGroup>
+            {itemGroups.ToString().TrimEnd()}
 
             </Project>
 
@@ -212,6 +457,11 @@ static class Scaffold
     }
 
     static string ProgramFile(string ns) => $$"""
+        using System;
+        using System.Linq;
+        using BenchmarkDotNet.ConsoleArguments;
+        using BenchmarkDotNet.ConsoleArguments.ListBenchmarks;
+        using BenchmarkDotNet.Loggers;
         using BenchmarkDotNet.Running;
 
         namespace {{ns}};
@@ -219,13 +469,47 @@ static class Scaffold
         public static class Program
         {
             // Pass BenchmarkDotNet CLI options through, e.g. --filter, --job short, --statisticalTest 3%.
-            public static void Main(string[] args) =>
-                BenchmarkSwitcher.FromAssembly(typeof(Program).Assembly).Run(args);
+            // Set BDN_DISASM=1 for source-interleaved disassembly and diff exports on decision runs.
+            public static int Main(string[] args)
+            {
+                ArgumentNullException.ThrowIfNull(args);
+                var summaries = BenchmarkSwitcher.FromAssembly(typeof(Program).Assembly).Run(args).ToArray();
+                if (summaries.Length == 0)
+                    return IsValidInformationalCommand(args) ? 0 : 1;
+
+                foreach (var summary in summaries)
+                {
+                    if (summary.HasCriticalValidationErrors ||
+                        summary.Reports.Length == 0 ||
+                        summary.Reports.Any(static r => !r.Success))
+                    {
+                        return 1;
+                    }
+                }
+
+                return 0;
+            }
+
+            private static bool IsValidInformationalCommand(string[] args)
+            {
+                if (args.Length == 1 &&
+                    (args[0].Equals("--help", StringComparison.OrdinalIgnoreCase) ||
+                     args[0].Equals("--version", StringComparison.OrdinalIgnoreCase)))
+                {
+                    return true;
+                }
+
+                var (isSuccess, _, options) = ConfigParser.Parse(args, NullLogger.Instance);
+                return isSuccess &&
+                       options is not null &&
+                       (options.PrintInformation || options.ListBenchmarkCaseMode != ListBenchmarkCaseMode.Disabled);
+            }
         }
 
         """;
 
     static string ConfigFile(string ns) => $$"""
+        using System;
         using BenchmarkDotNet.Configs;
         using BenchmarkDotNet.Diagnosers;
         using BenchmarkDotNet.Exporters.Json;
@@ -233,34 +517,41 @@ static class Scaffold
         namespace {{ns}};
 
         /// <summary>
-        /// Evidence bundle for each run: allocations, disassembly (with baseline diff) and full JSON.
-        /// No job is fixed here: choose it per run with --job short (feedback) or the default job (decisions).
+        /// Evidence bundle for each run: allocations and full JSON always; opt-in source-interleaved
+        /// disassembly (with baseline diff) when BDN_DISASM=1, keeping --job dry, --job short and
+        /// NativeAOT runs clean. Choose the job per run via CLI (--job short or default).
         /// </summary>
         public sealed class BenchmarkConfig : ManualConfig
         {
             public BenchmarkConfig()
             {
                 AddDiagnoser(MemoryDiagnoser.Default);
-                AddDiagnoser(new DisassemblyDiagnoser(new DisassemblyDiagnoserConfig(
-                    maxDepth: 3,
-                    printSource: true,
-                    exportGithubMarkdown: true,
-                    exportCombinedDisassemblyReport: true,
-                    exportDiff: true)));
                 AddExporter(JsonExporter.Full);
+
+                if (string.Equals(Environment.GetEnvironmentVariable("BDN_DISASM"), "1", StringComparison.Ordinal))
+                {
+                    AddDiagnoser(new DisassemblyDiagnoser(new DisassemblyDiagnoserConfig(
+                        maxDepth: 3,
+                        printSource: true,
+                        exportGithubMarkdown: true,
+                        exportCombinedDisassemblyReport: true,
+                        exportDiff: true)));
+                }
             }
         }
 
         """;
 
     static string ExampleFile(string ns) => $$"""
+        using System;
+        using System.Numerics;
         using BenchmarkDotNet.Attributes;
 
         namespace {{ns}};
 
         public enum InputShape
         {
-            Uniform,
+            MixedWidths,
             MostlySmall,
         }
 
@@ -268,60 +559,179 @@ static class Scaffold
         [Config(typeof(BenchmarkConfig))]
         public class ExampleBenchmarks
         {
-            private int[] _values = [];
+            private uint[] _values = Array.Empty<uint>();
 
             [Params(1_024, 65_536)]
             public int Count { get; set; }
 
-            [Params(InputShape.Uniform, InputShape.MostlySmall)]
+            [Params(InputShape.MixedWidths, InputShape.MostlySmall)]
             public InputShape Shape { get; set; }
 
             [GlobalSetup]
             public void Setup()
             {
                 var random = new Random(42);
-                _values = new int[Count];
+                _values = new uint[Count];
                 for (int i = 0; i < _values.Length; i++)
                 {
                     _values[i] = Shape switch
                     {
-                        InputShape.Uniform => random.Next(0, 1_000_000),
-                        _ => random.Next(100) < 95 ? random.Next(0, 128) : random.Next(0, 1_000_000),
+                        InputShape.MostlySmall => random.Next(100) < 95
+                            ? (uint)random.Next(0, 128)
+                            : NextByByteWidth(random, random.Next(2, 6)),
+                        _ => NextByByteWidth(random, random.Next(1, 6)),
                     };
                 }
             }
 
             [Benchmark(Baseline = true)]
-            public long ForLoop()
+            public long BranchingVarintLength()
             {
-                int[] values = _values;
-                long sum = 0;
+                uint[] values = _values;
+                long totalBytes = 0;
                 for (int i = 0; i < values.Length; i++)
                 {
-                    sum += values[i];
+                    uint v = values[i];
+                    if (v < (1u << 7)) totalBytes += 1;
+                    else if (v < (1u << 14)) totalBytes += 2;
+                    else if (v < (1u << 21)) totalBytes += 3;
+                    else if (v < (1u << 28)) totalBytes += 4;
+                    else totalBytes += 5;
                 }
 
-                return sum;
+                return totalBytes;
             }
 
             [Benchmark]
-            public long SpanForeach()
+            public long BitMathVarintLength()
             {
-                long sum = 0;
-                foreach (int value in _values.AsSpan())
+                uint[] values = _values;
+                long totalBytes = 0;
+                for (int i = 0; i < values.Length; i++)
                 {
-                    sum += value;
+                    totalBytes += (uint)(38 - BitOperations.LeadingZeroCount(values[i] | 1u)) / 7u;
                 }
 
-                return sum;
+                return totalBytes;
             }
+
+            private static uint NextByByteWidth(Random random, int width) => width switch
+            {
+                1 => (uint)random.Next(0, 1 << 7),
+                2 => (uint)random.Next(1 << 7, 1 << 14),
+                3 => (uint)random.Next(1 << 14, 1 << 21),
+                4 => (uint)random.Next(1 << 21, 1 << 28),
+                _ => (uint)random.NextInt64(1L << 28, 1L << 32),
+            };
         }
 
         """;
 
-    static string DetectTargetFramework(string workingDirectory)
+    static MsBuildProbe ProbeProvisionalProject(string projectPath, string? bodyTfm, bool allowOverwriteExisting, MutationLog mutations)
     {
-        if (FindUpwards(workingDirectory, "global.json") is null)
+        var tfmLines = string.IsNullOrEmpty(bodyTfm)
+            ? ""
+            : $"\n    <TargetFrameworks />\n    <TargetFramework>{bodyTfm}</TargetFramework>";
+        var probeContent = $"""
+            <Project>
+              <Import Project="Sdk.props" Sdk="Microsoft.NET.Sdk" />
+              <PropertyGroup>
+                <_ScaffoldNullable>$(Nullable)</_ScaffoldNullable>
+                <_ScaffoldImplicitUsings>$(ImplicitUsings)</_ScaffoldImplicitUsings>
+                <_ScaffoldIsPackable>$(IsPackable)</_ScaffoldIsPackable>
+                <_ScaffoldDebugType>$(DebugType)</_ScaffoldDebugType>
+                <_ScaffoldInheritedTargetFrameworks>$(TargetFrameworks)</_ScaffoldInheritedTargetFrameworks>
+                <OutputType>Exe</OutputType>{tfmLines}
+              </PropertyGroup>
+              <Import Project="Sdk.targets" Sdk="Microsoft.NET.Sdk" />
+            </Project>
+            """;
+
+        mutations.WriteFile(projectPath, new UTF8Encoding(false).GetBytes(probeContent), allowOverwriteExisting);
+        return ProbeExistingProject(projectPath);
+    }
+
+    static MsBuildProbe ProbeExistingProject(string projectPath, string? innerTargetFramework = null)
+    {
+        var probeDirectory = Path.GetDirectoryName(projectPath)!;
+        var args = new List<string>
+        {
+            "msbuild",
+            projectPath,
+            "-nologo",
+            "-p:Configuration=Release",
+        };
+        if (!string.IsNullOrEmpty(innerTargetFramework))
+            args.Add($"-p:TargetFramework={innerTargetFramework}");
+
+        args.Add("-getProperty:TargetFramework,TargetFrameworks,_ScaffoldInheritedTargetFrameworks,ManagePackageVersionsCentrally,_ScaffoldNullable,_ScaffoldImplicitUsings,_ScaffoldIsPackable,_ScaffoldDebugType,DirectoryPackagesPropsPath,DirectoryBuildPropsPath");
+        args.Add("-getItem:PackageVersion");
+
+        var (code, stdout, stderr) = RunDotnetStreams(probeDirectory, [.. args]);
+
+        if (code != 0)
+        {
+            var detail = string.IsNullOrWhiteSpace(stderr) ? stdout : stderr;
+            throw new ScaffoldException($"MSBuild evaluation failed for {projectPath}: {detail.Trim()}");
+        }
+
+        var jsonStart = stdout.IndexOf('{');
+        if (jsonStart < 0)
+            throw new ScaffoldException($"Unexpected MSBuild probe output: {stdout.Trim()}");
+
+        using var doc = JsonDocument.Parse(stdout[jsonStart..]);
+        var props = doc.RootElement.GetProperty("Properties");
+        string GetProp(string name) => props.TryGetProperty(name, out var v) ? (v.GetString() ?? "").Trim() : "";
+
+        var packageVersions = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var duplicates = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (doc.RootElement.TryGetProperty("Items", out var items) &&
+            items.TryGetProperty("PackageVersion", out var pvArray) &&
+            pvArray.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in pvArray.EnumerateArray())
+            {
+                var id = item.TryGetProperty("Identity", out var idEl) ? idEl.GetString() : null;
+                if (string.IsNullOrWhiteSpace(id))
+                    continue;
+                var ver = item.TryGetProperty("Version", out var verEl) ? (verEl.GetString() ?? "").Trim() : "";
+                if (!packageVersions.TryAdd(id, ver))
+                    duplicates.Add(id);
+            }
+        }
+
+        var dirBuildProps = GetProp("DirectoryBuildPropsPath");
+        var dirPackagesProps = GetProp("DirectoryPackagesPropsPath");
+        return new MsBuildProbe(
+            TargetFramework: GetProp("TargetFramework"),
+            TargetFrameworks: GetProp("TargetFrameworks"),
+            InheritedTargetFrameworks: GetProp("_ScaffoldInheritedTargetFrameworks"),
+            CentralPackageManagement: string.Equals(GetProp("ManagePackageVersionsCentrally"), "true", StringComparison.OrdinalIgnoreCase),
+            Nullable: GetProp("_ScaffoldNullable"),
+            ImplicitUsings: GetProp("_ScaffoldImplicitUsings"),
+            IsPackable: GetProp("_ScaffoldIsPackable"),
+            DebugType: GetProp("_ScaffoldDebugType"),
+            DirectoryBuildPropsPath: string.IsNullOrEmpty(dirBuildProps) || !File.Exists(dirBuildProps) ? null : Path.GetFullPath(dirBuildProps),
+            DirectoryPackagesPropsPath: string.IsNullOrEmpty(dirPackagesProps) || !File.Exists(dirPackagesProps) ? null : Path.GetFullPath(dirPackagesProps),
+            PackageVersions: packageVersions,
+            DuplicatePackageVersions: duplicates);
+    }
+
+    static List<string> SplitTargetFrameworks(string targetFrameworks) =>
+        targetFrameworks
+            .Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+    static int ParseMaxRuntimeMajor(string tfm) =>
+        Regex.Matches(tfm, @"net(\d+)\.\d")
+            .Select(m => int.Parse(m.Groups[1].Value))
+            .DefaultIfEmpty(0)
+            .Max();
+
+    static string DetectTargetFramework(string workingDirectory, string? gitRoot)
+    {
+        if (FindUpwards(workingDirectory, "global.json", gitRoot) is null)
         {
             // No pin: prefer the newest stable SDK over an installed preview.
             var (listCode, list) = RunDotnet(workingDirectory, "--list-sdks");
@@ -341,76 +751,34 @@ static class Scaffold
         return $"net{match.Groups[1].Value}.0";
     }
 
-    static Dictionary<string, string> DeclaredProperties(string propsFile)
+    static List<string> MissingDirectoriesDeepestFirst(string path)
     {
-        var properties = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var e in XDocument.Load(propsFile).Descendants().Where(e => e.Parent?.Name.LocalName == "PropertyGroup"))
-            properties[e.Name.LocalName] = e.Value.Trim();
-        return properties;
+        var missing = new List<string>();
+        for (var dir = new DirectoryInfo(path); dir is not null && !dir.Exists; dir = dir.Parent)
+            missing.Add(dir.FullName);
+        return missing;
     }
 
-    static bool UsesCentralPackageManagement(string packagesProps)
+    static string? FindGitRoot(string start)
     {
-        var doc = XDocument.Load(packagesProps);
-        return doc.Descendants().Any(e =>
-            e.Name.LocalName == "ManagePackageVersionsCentrally" &&
-            string.Equals(e.Value.Trim(), "true", StringComparison.OrdinalIgnoreCase));
-    }
-
-    /// <summary>
-    /// Adds a PackageVersion entry by text insertion so the file's formatting survives.
-    /// Returns the already pinned version, or null when the entry was added.
-    /// </summary>
-    static string? EnsurePackageVersion(string packagesProps, string package, string version)
-    {
-        var hasBom = File.ReadAllBytes(packagesProps) is [0xEF, 0xBB, 0xBF, ..];
-        var text = File.ReadAllText(packagesProps);
-        var entry = new Regex(@"^(?<indent>[ \t]*)<PackageVersion\s+Include=""(?<id>[^""]+)""[^\n]*$", RegexOptions.Multiline);
-        var entries = entry.Matches(text);
-        var existing = entries.FirstOrDefault(m => string.Equals(m.Groups["id"].Value, package, StringComparison.OrdinalIgnoreCase));
-        if (existing is not null)
+        for (var dir = new DirectoryInfo(start); dir is not null; dir = dir.Parent)
         {
-            var pinned = Regex.Match(existing.Value, @"Version=""(?<v>[^""]+)""");
-            return pinned.Success ? pinned.Groups["v"].Value : "(version set elsewhere)";
+            if (Path.Exists(Path.Combine(dir.FullName, ".git")))
+                return dir.FullName;
         }
 
-        var newline = text.Contains("\r\n") ? "\r\n" : "\n";
-        if (entries.Count > 0)
-        {
-            // Keep alphabetical order when the file already has it; otherwise append after the last entry.
-            var next = entries.FirstOrDefault(m => string.Compare(m.Groups["id"].Value, package, StringComparison.OrdinalIgnoreCase) > 0);
-            var indent = (next ?? entries[^1]).Groups["indent"].Value;
-            var line = $"{indent}<PackageVersion Include=\"{package}\" Version=\"{version}\" />";
-            text = next is not null
-                ? text.Insert(next.Index, line + newline)
-                : text.Insert(entries[^1].Index + entries[^1].Length, newline + line);
-        }
-        else
-        {
-            var close = text.LastIndexOf("</Project>", StringComparison.Ordinal);
-            if (close < 0)
-                throw new ScaffoldException($"Cannot find </Project> in {packagesProps}");
-            var group = $"  <ItemGroup>{newline}    <PackageVersion Include=\"{package}\" Version=\"{version}\" />{newline}  </ItemGroup>{newline}";
-            text = text.Insert(close, group);
-        }
-
-        File.WriteAllText(packagesProps, text, new UTF8Encoding(hasBom));
         return null;
     }
 
     static string? FindSolution(string start)
     {
-        var root = new DirectoryInfo(start);
-        while (root is not null && !Path.Exists(Path.Combine(root.FullName, ".git")))
-        {
-            root = root.Parent;
-        }
-
+        var root = FindGitRoot(start);
         if (root is null)
         {
             return null; // Outside Git, only an explicit --solution can establish ownership.
         }
 
+        var pathComparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
         for (var dir = new DirectoryInfo(start); dir is not null; dir = dir.Parent)
         {
             var solutions = dir.GetFiles("*.sln").Concat(dir.GetFiles("*.slnx")).ToList();
@@ -423,7 +791,7 @@ static class Scaffold
                 Console.WriteLine($"  Several solutions in {dir.FullName}; pass --solution to choose one.");
                 return null;
             }
-            if (dir.FullName == root.FullName)
+            if (string.Equals(dir.FullName, root, pathComparison))
             {
                 break;
             }
@@ -432,13 +800,21 @@ static class Scaffold
         return null;
     }
 
-    static string? FindUpwards(string start, string fileName)
+    static string? FindUpwards(string start, string fileName, string? stopAt = null)
     {
+        var pathComparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        var normalizedStop = stopAt?.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
         for (var dir = new DirectoryInfo(start); dir is not null; dir = dir.Parent)
         {
             var candidate = Path.Combine(dir.FullName, fileName);
             if (File.Exists(candidate))
                 return candidate;
+
+            if (normalizedStop is not null &&
+                string.Equals(dir.FullName.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar), normalizedStop, pathComparison))
+            {
+                break;
+            }
         }
 
         return null;
@@ -465,6 +841,12 @@ static class Scaffold
 
     static (int Code, string Output) RunDotnet(string workingDirectory, params string[] arguments)
     {
+        var (code, stdout, stderr) = RunDotnetStreams(workingDirectory, arguments);
+        return (code, stdout + stderr);
+    }
+
+    static (int Code, string Stdout, string Stderr) RunDotnetStreams(string workingDirectory, params string[] arguments)
+    {
         var start = new ProcessStartInfo("dotnet")
         {
             WorkingDirectory = workingDirectory,
@@ -478,23 +860,194 @@ static class Scaffold
         var stderr = process.StandardError.ReadToEndAsync();
         var stdout = process.StandardOutput.ReadToEnd();
         process.WaitForExit();
-        return (process.ExitCode, stdout + stderr.Result);
+        return (process.ExitCode, stdout, stderr.Result);
     }
 }
+
+/// <summary>
+/// Tracks only files actually written by this scaffold invocation, uses exclusive creation for new
+/// files, verifies byte-level ownership before updating or rolling back, and surfaces rollback issues.
+/// </summary>
+sealed class MutationLog(List<string> createdDirectoriesDeepestFirst)
+{
+    readonly Dictionary<string, FileMutation> _byPath = new(
+        OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+    readonly List<FileMutation> _order = [];
+
+    public void WriteFile(string path, byte[] newBytes, bool allowOverwriteExisting)
+    {
+        var fullPath = Path.GetFullPath(path);
+        if (_byPath.TryGetValue(fullPath, out var existing))
+        {
+            EnsureOwned(existing);
+            AtomicReplace(fullPath, newBytes);
+            existing.LastWrittenBytes = newBytes;
+            return;
+        }
+
+        if (!allowOverwriteExisting)
+        {
+            CreateNewExclusive(fullPath, newBytes);
+            Record(new FileMutation(fullPath, OriginalBytes: null, LastWrittenBytes: newBytes));
+            return;
+        }
+
+        if (!File.Exists(fullPath))
+        {
+            CreateNewExclusive(fullPath, newBytes);
+            Record(new FileMutation(fullPath, OriginalBytes: null, LastWrittenBytes: newBytes));
+            return;
+        }
+
+        var original = File.ReadAllBytes(fullPath);
+        AtomicReplace(fullPath, newBytes);
+        Record(new FileMutation(fullPath, OriginalBytes: original, LastWrittenBytes: newBytes));
+    }
+
+    public List<string> Rollback()
+    {
+        var errors = new List<string>();
+        for (int i = _order.Count - 1; i >= 0; i--)
+        {
+            var m = _order[i];
+            try
+            {
+                if (!File.Exists(m.Path))
+                {
+                    if (m.OriginalBytes is not null)
+                        errors.Add($"Skipped rollback of {m.Path}: file was deleted externally.");
+                    continue;
+                }
+
+                var current = File.ReadAllBytes(m.Path);
+                if (!current.AsSpan().SequenceEqual(m.LastWrittenBytes))
+                {
+                    errors.Add($"Skipped rollback of {m.Path}: file was modified externally.");
+                    continue;
+                }
+
+                if (m.OriginalBytes is null)
+                {
+                    File.Delete(m.Path);
+                }
+                else
+                {
+                    AtomicReplace(m.Path, m.OriginalBytes);
+                }
+            }
+            catch (Exception ex)
+            {
+                errors.Add($"Failed to roll back {m.Path}: {ex.Message}");
+            }
+        }
+
+        foreach (var dir in createdDirectoriesDeepestFirst)
+        {
+            try
+            {
+                if (Directory.Exists(dir) && !Directory.EnumerateFileSystemEntries(dir).Any())
+                    Directory.Delete(dir);
+            }
+            catch (Exception ex)
+            {
+                errors.Add($"Failed to remove empty directory {dir}: {ex.Message}");
+            }
+        }
+
+        return errors;
+    }
+
+    void Record(FileMutation mutation)
+    {
+        _byPath[mutation.Path] = mutation;
+        _order.Add(mutation);
+    }
+
+    static void EnsureOwned(FileMutation mutation)
+    {
+        if (!File.Exists(mutation.Path))
+            throw new ScaffoldException($"Aborting: {mutation.Path} was deleted externally during scaffolding.");
+        var current = File.ReadAllBytes(mutation.Path);
+        if (!current.AsSpan().SequenceEqual(mutation.LastWrittenBytes))
+            throw new ScaffoldException($"Aborting: {mutation.Path} was modified externally during scaffolding.");
+    }
+
+    static void CreateNewExclusive(string fullPath, byte[] bytes)
+    {
+        try
+        {
+            using var fs = new FileStream(fullPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            fs.Write(bytes);
+        }
+        catch (IOException) when (File.Exists(fullPath))
+        {
+            throw new ScaffoldException($"Refusing to overwrite {fullPath}: file appeared concurrently (pass --force).");
+        }
+    }
+
+    static void AtomicReplace(string fullPath, byte[] bytes)
+    {
+        var tempPath = Path.Combine(
+            Path.GetDirectoryName(fullPath)!,
+            $".{Path.GetFileName(fullPath)}.{Guid.NewGuid():N}.tmp");
+        try
+        {
+            File.WriteAllBytes(tempPath, bytes);
+            File.Move(tempPath, fullPath, overwrite: true);
+        }
+        finally
+        {
+            if (File.Exists(tempPath))
+                File.Delete(tempPath);
+        }
+    }
+
+    sealed class FileMutation(string path, byte[]? OriginalBytes, byte[] LastWrittenBytes)
+    {
+        public string Path { get; } = path;
+        public byte[]? OriginalBytes { get; } = OriginalBytes;
+        public byte[] LastWrittenBytes { get; set; } = LastWrittenBytes;
+    }
+}
+
+sealed record TfmPackageSpec(
+    string TargetFramework,
+    bool CentralPackageManagement,
+    string DesiredVersion,
+    Dictionary<string, string> LocalPackageVersions);
+
+sealed record MsBuildProbe(
+    string TargetFramework,
+    string TargetFrameworks,
+    string InheritedTargetFrameworks,
+    bool CentralPackageManagement,
+    string Nullable,
+    string ImplicitUsings,
+    string IsPackable,
+    string DebugType,
+    string? DirectoryBuildPropsPath,
+    string? DirectoryPackagesPropsPath,
+    Dictionary<string, string> PackageVersions,
+    HashSet<string> DuplicatePackageVersions);
 
 sealed class Options
 {
     public const string Usage = """
         Usage: dotnet run scaffold-bdn-project.cs -- <output-dir> [options]
 
+        Requires a .NET 10+ SDK to launch this file-based app. If the target repo pins an
+        older SDK in global.json, invoke this command from outside that directory (such as
+        the skill directory) with explicit paths for <output-dir> and --reference.
+
           <output-dir>                   Project directory; its name becomes the project name.
           --namespace <ns>               Root namespace (default: derived from the directory name).
-          --target-framework <tfm>       Target framework (default: inherited from Directory.Build.props,
+          --target-framework <tfm>       Target framework (default: inherited from MSBuild/Directory.Build.props,
                                          else net<major>.0 of the SDK pinned by global.json, else of the
                                          newest stable SDK installed).
           --bdn-version <version>        BenchmarkDotNet version (default: newest stable that can run the
                                          target runtime). Under central package management it is only used
-                                         when no PackageVersion exists yet.
+                                         when no active PackageVersion exists yet, emitted as a project-local
+                                         PackageVersion so shared Directory.Packages.props is never modified.
           --reference <csproj>           Add a ProjectReference to the code under test (repeatable).
           --solution <sln|slnx>          Add the project to this solution.
           --no-solution                  Do not add the project to any solution. By default the nearest

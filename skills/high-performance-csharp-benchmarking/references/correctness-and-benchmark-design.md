@@ -47,14 +47,17 @@ Report results per distribution. One global mean is not enough when workload sha
 Signs of an invalid benchmark:
 
 - The optimized method returns a different value or skips work.
+- Cost shifting: an allocation, copy or conversion is moved out of the measured method onto the caller (for example, changing a hot path to take `ReadOnlySpan<T>` while production callers must allocate or copy to supply it).
 - Setup cost is included in only one of the compared benchmarks.
 - The benchmark allocates inside the measured method unintentionally.
+- Mutated-input wrap-around: pre-built inputs are reused across more invocations than prepared, so in-place algorithms silently run on already-mutated state.
 - The method is too small and dominated by harness overhead, or uses `[IterationSetup]` for sub-100 ms work.
 - Constant or `static readonly` inputs let the JIT fold or specialize work that production cannot.
 - `OperationsPerInvoke` does not match the inner loop.
 - Buffer reuse gives cache locality production will not have (or the reverse).
 - A scalar reference is compared against a vector path on hardware that does not accelerate it, or vice versa.
 - A monomorphic benchmark stands in for a polymorphic production call site.
+- A candidate is compared against a stale baseline from an earlier session under different thermal or system load instead of an in-run baseline or paired launches.
 - The benchmark ran on a different runtime than intended (check the `// Runtime=` line).
 
 ## Interpretation

@@ -6,14 +6,15 @@ Use BenchmarkDotNet as a reproducible evidence generator:
 
 - Deterministic input: fixed seeds or checked-in traces. Build inputs in `[GlobalSetup]`; feed realistic cases with `[Params]`/`[ParamsSource]`/`[ArgumentsSource]`.
 - Keep setup, parsing, data allocation and verification out of measured methods unless they are the work being measured.
-- Return a value or write to a consumed buffer so the JIT cannot remove the work.
+- Return a value or write to a consumed buffer so the JIT cannot remove the work. For `void` methods or multiple scalar/reference outputs, pass values into a `private readonly Consumer _consumer = new();` field via `_consumer.Consume(...)`. For `ref struct` or `Span<T>` results (which cannot be returned from `[Benchmark]` or passed directly to `Consumer.Consume<T>`), return an observable scalar derived from the result (for example length, checksum or a selected element) or consume individual elements via `_consumer.Consume(...)`. For lazy `IEnumerable<T>` sequences, call `sequence.Consume(_consumer)` (`using BenchmarkDotNet.Engines;`) or iterate explicitly and consume each element—calling `_consumer.Consume(sequence)` only consumes the enumerable reference without evaluating the iterator.
 - Set `OperationsPerInvoke` when a benchmark method loops over N logical operations.
 - Benchmark classes must be `public` and not `sealed`; benchmark methods must be `public`.
-- Do not use `[IterationSetup]`/`[IterationCleanup]` for microbenchmarks: they force one invocation per iteration, so timer resolution and harness overhead dominate. Use them only for operations of roughly 100 ms or more; otherwise restructure (for example, pre-build N inputs and consume one per invocation).
+- Do not use `[IterationSetup]`/`[IterationCleanup]` for microbenchmarks: they force one invocation per iteration, so timer resolution and harness overhead dominate. Use them only for operations of roughly 100 ms or more; otherwise restructure. For mutating operations (in-place sort, decode, pool/collection updates), do **not** wrap around a fixed array of `N` pre-built inputs—when `InvokeCount > N`, later invocations silently run on already-mutated data. Instead, copy from an immutable template into a scratch buffer inside both baseline and candidate, or batch enough copies per invocation that an iteration exceeds ~100 ms before resetting in `[IterationSetup]`.
 
 Evidence config (what the scaffold generates):
 
 ```csharp
+using System;
 using BenchmarkDotNet.Configs;
 using BenchmarkDotNet.Diagnosers;
 using BenchmarkDotNet.Exporters.Json;
@@ -23,13 +24,18 @@ public sealed class BenchmarkConfig : ManualConfig
     public BenchmarkConfig()
     {
         AddDiagnoser(MemoryDiagnoser.Default);
-        AddDiagnoser(new DisassemblyDiagnoser(new DisassemblyDiagnoserConfig(
-            maxDepth: 3,
-            printSource: true,
-            exportGithubMarkdown: true,
-            exportCombinedDisassemblyReport: true,
-            exportDiff: true)));   // baseline-vs-candidate asm diff
         AddExporter(JsonExporter.Full);
+
+        // Opt-in disassembly keeps --job dry, --job short and NativeAOT runs clean.
+        if (string.Equals(Environment.GetEnvironmentVariable("BDN_DISASM"), "1", StringComparison.Ordinal))
+        {
+            AddDiagnoser(new DisassemblyDiagnoser(new DisassemblyDiagnoserConfig(
+                maxDepth: 3,
+                printSource: true,
+                exportGithubMarkdown: true,
+                exportCombinedDisassemblyReport: true,
+                exportDiff: true)));   // baseline-vs-candidate asm diff
+        }
     }
 }
 ```
@@ -37,12 +43,17 @@ public sealed class BenchmarkConfig : ManualConfig
 Keep the job out of the config and choose it per run, so feedback and decision runs use the same code:
 
 ```bash
-dotnet run -c Release -- --filter "*Parser*" --job short                    # feedback loop
-dotnet run -c Release -- --filter "*Parser*" --statisticalTest 3%           # decision run (default job)
-dotnet run -c Release -- --filter "*Parser*" --job dry                      # smoke test: does it run?
+dotnet run -c Release -- --filter "*Parser*" --job short                              # feedback loop
+BDN_DISASM=1 dotnet run -c Release -- --filter "*Parser*" --launchCount 3 --statisticalTest 3%  # decision run
+dotnet run -c Release -- --filter "*Parser*" --job dry                                # smoke test: does it run?
 ```
 
-When a repository defines named profiles (for example quick/decisive), use those instead.
+In PowerShell, set `$env:BDN_DISASM = "1"` before the decision run (or use BenchmarkDotNet's built-in `--disasm --disasmDepth 3 --disasmDiff`). When a repository defines named profiles (for example quick/decisive), use those instead.
+
+## Async and Concurrent Benchmarks
+
+- **Async kernels:** Return `Task` or `ValueTask` directly from `[Benchmark]` rather than blocking with `.GetAwaiter().GetResult()` (which measures a different code path and can deadlock under a `SynchronizationContext`). Account for async state-machine and `Task` allocation overhead when comparing synchronous vs. asynchronous or `ValueTask` fast paths.
+- **Multi-threaded / contention kernels:** Avoid spawning `Task.Run` inside `[Benchmark]`, which measures ThreadPool dispatch jitter instead of contention. Pre-spawn worker threads in `[GlobalSetup]` synchronized with a `Barrier` (setting `OperationsPerInvoke` to total completed work), or switch to a bounded multi-threaded replay harness when scheduling, queueing or lock contention is the primary question.
 
 ## Runtime Selection
 
@@ -72,16 +83,16 @@ AddJob(Job.Default
 
 ## Layout and Noise Controls
 
+- `--launchCount` defaults to `1`, so `--statisticalTest` only tests within-process variance and misses 3–8% cross-launch shifts from JIT code alignment and ASLR (pseudoreplication). For small claims (`<= 5–10%`), pair `--statisticalTest` with `--launchCount 3` (or higher) and `--memoryRandomization`.
 - `--memoryRandomization` randomizes allocation alignment between iterations; use it when results look bimodal or sensitive to alignment.
-- `--launchCount` above 1 exposes between-process variance (code placement, ASLR).
-- `--affinity` pins the benchmark process for deeper investigation; first make the benchmark valid.
-- BenchmarkDotNet switches Windows to the High Performance power plan by default; still avoid decisive runs on battery, thermally throttled hosts or noisy VMs.
+- `--affinity` pins the benchmark process for deeper investigation; first make the benchmark valid. On hybrid P-core/E-core CPUs (modern Intel and Apple Silicon), OS scheduling across heterogeneous cores causes bimodal timings—pin to performance cores or verify core placement before trusting small deltas.
+- BenchmarkDotNet switches Windows to the High Performance power plan by default; still avoid decisive runs on battery, thermally throttled hosts, noisy VMs, or directories actively scanned by real-time antivirus/Windows Defender (which stalls BDN's dynamic child builds).
 
 ## Hardware Counters and Profilers
 
 - BenchmarkDotNet's `[HardwareCounters(...)]` and `--counters` work **only on Windows**, through ETW, with `BenchmarkDotNet.Diagnostics.Windows` referenced and an elevated process. They usually fail or lie under Hyper-V guests, WSL, containers, CI runners and cloud VMs.
 - On Linux, use `perf stat -e branches,branch-misses,cache-misses,instructions` against the benchmark process, or BenchmarkDotNet's `[PerfCollectProfiler]` attribute (config-only; not a `--profiler` value).
-- Cross-platform tracing: `EventPipeProfiler` (`--profiler EP`) produces a `.nettrace` for PerfView/Visual Studio/speedscope. Windows: `--profiler ETW`.
+- Cross-platform tracing: `EventPipeProfiler` (`--profiler EP`) produces a `.nettrace` for PerfView/Visual Studio/speedscope. Windows: `--profiler ETW` (also requires `BenchmarkDotNet.Diagnostics.Windows` and elevation).
 - When counters are unavailable, rely on distribution-sensitive timings, disassembly and profiler output, and say which evidence is missing.
 
 ## Quick Checks Without BenchmarkDotNet
@@ -115,7 +126,7 @@ For each decision (and for AI-assisted loops), keep together:
 Do not fail ordinary CI on small timing deltas. Prefer:
 
 - Correctness tests as hard gates.
-- `--job dry` runs so benchmarks cannot silently rot.
+- `--job dry` runs so benchmarks cannot silently rot. Ensure `Program.Main` inspects returned `Summary` objects and returns a non-zero exit code on `HasCriticalValidationErrors`, empty reports or `!report.Success` (BenchmarkDotNet's default `void Main` exits `0` even on failures).
 - Allocation regressions as hard or near-hard gates when an allocation budget exists (allocation counts are far less noisy than time).
 - Benchmark artifacts uploaded for review.
 - Scheduled or manual performance jobs on stable, dedicated runners.
