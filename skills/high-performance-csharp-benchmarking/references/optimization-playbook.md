@@ -52,6 +52,7 @@ A claim that an abstraction (generic value-type policy, static abstract members,
 - Show in disassembly that calls are inlined or devirtualized and that no extra indirection or copying remains. Shared generic code for reference-type arguments is not specialized per type; value-type instantiations are.
 - Large structs can lose to references through copying; measure `in`/`ref readonly` rather than applying them everywhere.
 - Count generic code growth and compile/JIT time as costs.
+- Do not sprinkle `[MethodImpl(MethodImplOptions.AggressiveInlining)]` without evidence: forced inlining bloats callers, increases instruction-cache pressure, and can degrade register allocation or Dynamic PGO. Keep it only when disassembly and measurements show a clear win.
 - If the evidence does not support "zero", narrow the claim or keep the simpler code.
 
 ## SIMD and Intrinsics

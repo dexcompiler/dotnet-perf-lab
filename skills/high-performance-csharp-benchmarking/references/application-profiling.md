@@ -41,4 +41,8 @@ perf report --stdio -i perf.jit.data
 perf annotate --stdio -i perf.jit.data
 ```
 
-Set `app_pid` to the replica PID. Verify stacks resolve and load matching native debug symbols where needed. Samples can land after the instruction that stalled. Inspect neighboring instructions before assigning cost to a load or branch. Keep the profiles for attribution and repeat the decision run with normal deployment settings. [Upstream profiling examples](https://github.com/EgorBo/BlazingFastDotnet/blob/main/SKILL.md#profiling-and-performance-analysis)
+Set `app_pid` to the replica PID. Verify stacks resolve and load matching native debug symbols where needed. Samples can land after the instruction that stalled. Inspect neighboring instructions before assigning cost to a load or branch.
+
+On Windows, collect OS-level ETW CPU samples with an elevated `PerfView` session (`PerfView collect /KernelEvents=Profile /ClrEvents=JITSymbols /MaxCollectSec=15 /NoGui /Merge:true /Zip:true`) or Windows Performance Recorder (`wpr -start CPU` / `wpr -stop cpu.etl`) to avoid managed safepoint bias.
+
+Keep the profiles for attribution and repeat the decision run with normal deployment settings. [Upstream profiling examples](https://github.com/EgorBo/BlazingFastDotnet/blob/main/SKILL.md#profiling-and-performance-analysis)
